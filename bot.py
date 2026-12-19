@@ -215,10 +215,9 @@ async def monitor():
                 log.info("Моніторинг активний: дата=%s, група=%s, інтервали=%s", schedule["date"], GROUP, schedule["intervals"])
 
                 today_key = now.date().isoformat()
-                # Try to deliver today's full schedule as soon as it appears after
-                # midnight. Since the monitor retries every minute, 09:00 is the
+                # Try to deliver today's full schedule starting at 00:30. Since the monitor retries every minute, 09:00 is the
                 # fallback deadline: the first successful fetch after 09:00 is sent.
-                if now.time() >= time(0, 5) and state["daily_sent"] != today_key:
+                if now.time() >= time(0, 30) and state["daily_sent"] != today_key:
                     await send_message(
                         session,
                         schedule_text(schedule, "Повний графік відключень на сьогодні"),
