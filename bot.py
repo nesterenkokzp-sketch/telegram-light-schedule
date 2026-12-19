@@ -196,18 +196,44 @@ async def monitor():
                     sort_keys=True,
                 )
 
-                if state["signature"] is not None and signature != state["signature"]:
+                previous_signature = None
+                if state["signature"] is not None:
+                    try:
+                        previous_signature = json.loads(state["signature"])
+                    except (TypeError, json.JSONDecodeError):
+                        previous_signature = None
+
+                # A new calendar day is a new daily schedule, not an intraday change.
+                if (
+                    previous_signature
+                    and previous_signature.get("date") == schedule["date"]
+                    and signature != state["signature"]
+                ):
                     await send_message(session, schedule_text(schedule, "Графік змінено"))
+                    log.info("Надіслано повідомлення про зміну графіка: дата=%s", schedule["date"])
                 state["signature"] = signature
                 log.info("Моніторинг активний: дата=%s, група=%s, інтервали=%s", schedule["date"], GROUP, schedule["intervals"])
 
                 today_key = now.date().isoformat()
-                if now.time() >= time(11, 0) and state["daily_sent"] != today_key:
+                # Try to deliver today's full schedule as soon as it appears after
+                # midnight. Since the monitor retries every minute, 09:00 is the
+                # fallback deadline: the first successful fetch after 09:00 is sent.
+                if now.time() >= time(0, 5) and state["daily_sent"] != today_key:
                     await send_message(
                         session,
-                        schedule_text(schedule, "Графік відключень на сьогодні"),
+                        schedule_text(schedule, "Повний графік відключень на сьогодні"),
                     )
                     state["daily_sent"] = today_key
+                    save_state(state)
+                    log.info(
+                        "Повний графік надіслано: дата=%s, час_перевірки=%s",
+                        today_key, now.strftime("%H:%M:%S"),
+                    )
+                elif state["daily_sent"] != today_key and now.time() < time(9, 0):
+                    log.info(
+                        "Очікується публікація графіка на сьогодні; наступна перевірка через %d секунд",
+                        POLL_SECONDS,
+                    )
 
                 previous = (
                     datetime.fromisoformat(state["last_check"])
