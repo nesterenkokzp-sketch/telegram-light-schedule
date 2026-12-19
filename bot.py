@@ -50,59 +50,58 @@ def parse_intervals(line):
 
 def parse_schedule(html, wanted_group):
     soup = BeautifulSoup(html, "html.parser")
-    paragraphs = [p.get_text(" ", strip=True) for p in soup.select(".power-off__text p")]
-    if not paragraphs:
-        paragraphs = [x.strip() for x in soup.stripped_strings]
+    text = soup.get_text(" ", strip=True)
 
-    schedules = []
-    current_date = None
-    current_updated = None
-    current_groups = {}
+    today = local_now().date()
 
-    def save_section():
-        if current_date and wanted_group in current_groups:
-            schedules.append({
-                "date": current_date.isoformat(),
-                "updated_at": current_updated,
-                "intervals": current_groups[wanted_group],
-            })
+    date_match = re.search(r"\b(\d{2}\.\d{2}\.\d{4})\b", text)
+    if not date_match:
+        raise ValueError("Не вдалося знайти дату графіка")
 
-    for line in paragraphs:
-        if "Графік погодинних відключень" in line or re.search(r"\bна\s+\d{2}\.\d{2}\.\d{4}", line):
-            found_date = parse_date(line)
-            if found_date:
-                save_section()
-                current_date = found_date
-                current_updated = None
-                current_groups = {}
-                continue
+    found_date = parse_date(date_match.group(1))
+    if found_date != today:
+        raise ValueError("API повернуло графік не на сьогодні")
 
-        if current_date and "станом на" in line:
-            tm = re.search(r"станом на\s+(\d{2}:\d{2})\s+(\d{2}\.\d{2}\.\d{4})", line)
-            if tm:
-                current_updated = f"{tm.group(2)} {tm.group(1)}"
-                continue
+    group_match = re.search(
+        rf"(?:Група\s*)?{re.escape(wanted_group)}\.\s*",
+        text,
+        re.IGNORECASE,
+    )
+    if not group_match:
+        raise ValueError(f"Не знайдено групу {wanted_group}")
 
-        if current_date and line.startswith("Група"):
-            match = re.match(r"^Група\s+(\d\.\d)\.\s*(.*)$", line)
-            if not match:
-                continue
-            group_id, detail = match.groups()
-            if group_id == wanted_group:
-                if "Електроенергія є" in detail:
-                    current_groups[group_id] = []
-                elif "Електроенергії немає" in detail:
-                    current_groups[group_id] = parse_intervals(detail)
-                else:
-                    # Unknown wording: do not invent an empty schedule.
-                    current_groups[group_id] = None
+    remaining = text[group_match.end():]
 
-    save_section()
-    today = local_now().date().isoformat()
-    for item in schedules:
-        if item["date"] == today and item["intervals"] is not None:
-            return item
-    raise ValueError(f"Не вдалося надійно прочитати графік групи {wanted_group} на сьогодні")
+    next_group = re.search(r"Група\s+\d\.\d\.", remaining)
+    if next_group:
+        remaining = remaining[:next_group.start()]
+
+    times = re.findall(r"\b(\d{2}:\d{2})\b", remaining)
+
+    if len(times) % 2:
+        raise ValueError("Непарна кількість часових значень у графіку")
+
+    intervals = []
+
+    for i in range(0, len(times), 2):
+        start, end = times[i], times[i + 1]
+
+        sh, sm = map(int, start.split(":"))
+        eh, em = map(int, end.split(":"))
+
+        if sh > 24 or eh > 24 or sm > 59 or em > 59:
+            continue
+
+        if (eh * 60 + em) <= (sh * 60 + sm):
+            continue
+
+        intervals.append((start, end))
+
+    return {
+        "date": found_date.isoformat(),
+        "updated_at": None,
+        "intervals": intervals,
+    }
 
 
 def load_state():
