@@ -138,9 +138,15 @@ async def send_message(session, text):
 
 
 async def get_schedule(session):
+    async def get_schedule(session):
     async with session.get(SOURCE_URL, timeout=aiohttp.ClientTimeout(total=30)) as response:
         response.raise_for_status()
-        html = await response.text()
+        payload = await response.json(content_type=None)
+
+    html = payload.get("rawHtml")
+    if not isinstance(html, str) or not html.strip():
+        raise ValueError("API Львівобленерго не повернуло rawHtml графіка")
+
     return parse_schedule(html, GROUP)
 
 
