@@ -144,6 +144,7 @@ async def send_message(session, message):
         data = await response.json()
         if response.status != 200 or not data.get("ok"):
             raise RuntimeError(f"Telegram API: {data}")
+        log.info("Telegram повідомлення успішно доставлено: message_id=%s", data.get("result", {}).get("message_id"))
 
 
 async def get_schedule(session):
@@ -222,8 +223,10 @@ async def monitor():
                     reminder_at = outage_start - timedelta(minutes=30)
                     reminder_key = f"{schedule['date']}:{start}"
 
+                    # If the service slept through the exact reminder minute,
+                    # send it on the next successful poll, but never after outage start.
                     if (
-                        previous < reminder_at <= now
+                        reminder_at <= now < outage_start
                         and reminder_key not in state["reminders"]
                     ):
                         await send_message(
@@ -232,6 +235,13 @@ async def monitor():
                             f"Група {GROUP}, початок о {start}.",
                         )
                         state["reminders"].append(reminder_key)
+                        state["reminders"] = state["reminders"][-100:]
+                        save_state(state)
+                        log.info(
+                            "Нагадування успішно надіслано: дата=%s, група=%s, початок=%s, запізнення_хв=%d",
+                            schedule["date"], GROUP, start,
+                            max(0, int((now - reminder_at).total_seconds() // 60)),
+                        )
 
                 state["last_check"] = now.isoformat()
                 state["reminders"] = state["reminders"][-100:]
