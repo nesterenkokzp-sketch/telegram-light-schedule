@@ -3,7 +3,7 @@ import json
 import logging
 import os
 import re
-from datetime import datetime, date, time, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -29,90 +29,96 @@ def local_now():
 
 
 def parse_date(text):
-    match = re.search(r"(\d{2})\.(\d{2})\.(\d{4})", text)
+    match = re.search(r"\b(\d{2})\.(\d{2})\.(\d{4})\b", text)
     if not match:
         return None
     day, month, year = map(int, match.groups())
     return date(year, month, day)
 
 
-def parse_intervals(line):
-    # Example: Група 3.2. Електроенергії немає з 18:00 до 20:00, з 22:00 до 23:00.
-    intervals = []
-    for start, end in re.findall(r"з\s+(\d{2}:\d{2})\s+до\s+(\d{2}:\d{2})", line):
-        sh, sm = map(int, start.split(":"))
-        eh, em = map(int, end.split(":"))
-        if sh > 24 or eh > 24 or sm > 59 or em > 59:
-            continue
-        intervals.append((start, end))
-    return intervals
+def valid_time(value):
+    try:
+        hour, minute = map(int, value.split(":"))
+        return 0 <= hour <= 23 and 0 <= minute <= 59
+    except (ValueError, AttributeError):
+        return False
 
 
 def parse_schedule(html, wanted_group):
     soup = BeautifulSoup(html, "html.parser")
-    text = soup.get_text(" ", strip=True)
-
+    # Preserve HTML block boundaries: flattening everything with spaces can
+    # accidentally mix the times belonging to adjacent groups.
+    text = soup.get_text("\n", strip=True)
     today = local_now().date()
 
-    date_match = re.search(r"\b(\d{2}\.\d{2}\.\d{4})\b", text)
-    if not date_match:
+    found_date = parse_date(text)
+    if not found_date:
         raise ValueError("Не вдалося знайти дату графіка")
-
-    found_date = parse_date(date_match.group(1))
     if found_date != today:
-        raise ValueError("API повернуло графік не на сьогодні")
+        raise ValueError(
+            f"API повернуло графік на {found_date:%d.%m.%Y}, а очікувалася дата {today:%d.%m.%Y}"
+        )
 
-    group_match = re.search(
-        rf"(?:Група\s*)?{re.escape(wanted_group)}\.\s*",
-        text,
+    group_pattern = re.compile(
+        rf"група\s*{re.escape(wanted_group)}(?!\d)",
         re.IGNORECASE,
     )
+    group_match = group_pattern.search(text)
     if not group_match:
-        raise ValueError(f"Не знайдено групу {wanted_group}")
+        raise ValueError(f"Не знайдено групу {wanted_group} у графіку")
 
     remaining = text[group_match.end():]
-
-    next_group = re.search(r"Група\s+\d\.\d\.", remaining)
+    next_group = re.search(r"група\s*\d+\.\d+", remaining, re.IGNORECASE)
     if next_group:
         remaining = remaining[:next_group.start()]
 
-    times = re.findall(r"\b(\d{2}:\d{2})\b", remaining)
-
-    if len(times) % 2:
-        raise ValueError("Непарна кількість часових значень у графіку")
-
+    # Accept only explicit outage ranges, not arbitrary clock values that may
+    # appear in headings, notes, or neighboring table cells.
+    ranges = re.findall(
+        r"з\s*(\d{1,2}:\d{2})\s*до\s*(\d{1,2}:\d{2})",
+        remaining,
+        re.IGNORECASE,
+    )
     intervals = []
-
-    for i in range(0, len(times), 2):
-        start, end = times[i], times[i + 1]
-
-        sh, sm = map(int, start.split(":"))
-        eh, em = map(int, end.split(":"))
-
-        if sh > 24 or eh > 24 or sm > 59 or em > 59:
+    for start, end in ranges:
+        start = start.zfill(5)
+        end = end.zfill(5)
+        if not valid_time(start) or not valid_time(end):
             continue
+        start_minutes = int(start[:2]) * 60 + int(start[3:])
+        end_minutes = int(end[:2]) * 60 + int(end[3:])
+        if end_minutes > start_minutes:
+            intervals.append((start, end))
 
-        if (eh * 60 + em) <= (sh * 60 + sm):
-            continue
-
-        intervals.append((start, end))
-
+    # Remove duplicates while preserving the source order.
+    intervals = list(dict.fromkeys(intervals))
     return {
         "date": found_date.isoformat(),
-        "updated_at": None,
         "intervals": intervals,
     }
 
 
 def load_state():
+    defaults = {
+        "signature": None,
+        "daily_sent": None,
+        "reminders": [],
+        "last_check": None,
+    }
     try:
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {"signature": None, "daily_sent": None, "reminders": [], "last_check": None}
+        stored = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        if isinstance(stored, dict):
+            defaults.update(stored)
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        pass
+    return defaults
 
 
 def save_state(state):
-    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    STATE_FILE.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
 
 
 def schedule_text(schedule, heading):
@@ -121,14 +127,18 @@ def schedule_text(schedule, heading):
         body = "\n".join(f"• {start}–{end}" for start, end in intervals)
     else:
         body = "За оприлюдненим графіком планових відключень для цієї групи не зазначено."
-    d = date.fromisoformat(schedule["date"]).strftime("%d.%m.%Y")
-    return f"⚡ {heading}\nГрупа {GROUP} · {d}\n{body}\n\nДжерело: Львівобленерго"
+    schedule_date = date.fromisoformat(schedule["date"]).strftime("%d.%m.%Y")
+    return f"⚡ {heading}\nГрупа {GROUP} · {schedule_date}\n{body}\n\nДжерело: Львівобленерго"
 
 
-async def send_message(session, text):
+async def send_message(session, message):
     async with session.post(
         f"{TELEGRAM_URL}/sendMessage",
-        json={"chat_id": CHAT_ID, "text": text, "disable_web_page_preview": True},
+        json={
+            "chat_id": CHAT_ID,
+            "text": message,
+            "disable_web_page_preview": True,
+        },
         timeout=aiohttp.ClientTimeout(total=20),
     ) as response:
         data = await response.json()
@@ -137,15 +147,16 @@ async def send_message(session, text):
 
 
 async def get_schedule(session):
-    async def get_schedule(session):
-    async with session.get(SOURCE_URL, timeout=aiohttp.ClientTimeout(total=30)) as response:
+    async with session.get(
+        SOURCE_URL,
+        timeout=aiohttp.ClientTimeout(total=30),
+    ) as response:
         response.raise_for_status()
         payload = await response.json(content_type=None)
 
-    html = payload.get("rawHtml")
+    html = payload.get("rawHtml") if isinstance(payload, dict) else None
     if not isinstance(html, str) or not html.strip():
         raise ValueError("API Львівобленерго не повернуло rawHtml графіка")
-
     return parse_schedule(html, GROUP)
 
 
@@ -160,36 +171,53 @@ async def monitor():
                     {"date": schedule["date"], "intervals": schedule["intervals"]},
                     sort_keys=True,
                 )
+
                 if state["signature"] is not None and signature != state["signature"]:
                     await send_message(session, schedule_text(schedule, "Графік змінено"))
                 state["signature"] = signature
 
                 today_key = now.date().isoformat()
                 if now.time() >= time(11, 0) and state["daily_sent"] != today_key:
-                    await send_message(session, schedule_text(schedule, "Графік відключень на сьогодні"))
+                    await send_message(
+                        session,
+                        schedule_text(schedule, "Графік відключень на сьогодні"),
+                    )
                     state["daily_sent"] = today_key
 
-                # If a check is delayed, send a reminder when the 30-minute point
-                # was crossed since the previous successful check.
-                previous = datetime.fromisoformat(state["last_check"]) if state.get("last_check") else now - timedelta(minutes=1)
-                for start, end in schedule["intervals"]:
-                    hh, mm = map(int, start.split(":"))
-                    outage_start = datetime.combine(date.fromisoformat(schedule["date"]), time(hh, mm), TZ)
+                previous = (
+                    datetime.fromisoformat(state["last_check"])
+                    if state.get("last_check")
+                    else now - timedelta(minutes=1)
+                )
+                schedule_day = date.fromisoformat(schedule["date"])
+                for start, _end in schedule["intervals"]:
+                    hour, minute = map(int, start.split(":"))
+                    outage_start = datetime.combine(
+                        schedule_day, time(hour, minute), TZ
+                    )
                     reminder_at = outage_start - timedelta(minutes=30)
-                    key = f'{schedule["date"]}:{start}'
-                    if previous < reminder_at <= now and key not in state["reminders"]:
+                    reminder_key = f"{schedule['date']}:{start}"
+
+                    if (
+                        previous < reminder_at <= now
+                        and reminder_key not in state["reminders"]
+                    ):
                         await send_message(
                             session,
-                            f"⏰ За графіком через 30 хвилин планове відключення.\nГрупа {GROUP}, початок о {start}.",
+                            "⏰ За графіком через 30 хвилин планове відключення.\n"
+                            f"Група {GROUP}, початок о {start}.",
                         )
-                        state["reminders"].append(key)
+                        state["reminders"].append(reminder_key)
 
                 state["last_check"] = now.isoformat()
-                # Keep state bounded.
                 state["reminders"] = state["reminders"][-100:]
                 save_state(state)
+
             except Exception:
-                log.exception("Не вдалося отримати або обробити графік; сповіщення не надсилалися.")
+                log.exception(
+                    "Не вдалося отримати або обробити графік; сповіщення не надсилалися."
+                )
+
             await asyncio.sleep(POLL_SECONDS)
 
 
@@ -213,4 +241,8 @@ app.on_startup.append(start_background)
 app.on_cleanup.append(stop_background)
 
 if __name__ == "__main__":
-    web.run_app(app, host="0.0.0.0", port=int(os.environ.get("PORT", "10000")))
+    web.run_app(
+        app,
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", "10000")),
+    )
