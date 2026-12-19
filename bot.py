@@ -18,7 +18,7 @@ TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "1801693817")
 GROUP = os.environ.get("POWER_GROUP", "3.2")
 TZ = ZoneInfo("Europe/Kyiv")
-SOURCE_URL = "https://api.loe.lviv.ua/api/menu_items/238"
+SOURCE_URL = "https://api.loe.lviv.ua/api/menus?page=1&type=photo-grafic"
 STATE_FILE = Path("bot_state.json")
 POLL_SECONDS = 60
 TELEGRAM_URL = f"https://api.telegram.org/bot{TOKEN}"
@@ -147,18 +147,41 @@ async def send_message(session, message):
 
 
 async def get_schedule(session):
+    # Current LOE API returns a Hydra collection (sometimes a plain list).
     async with session.get(
         SOURCE_URL,
+        headers={"Accept": "application/ld+json"},
         timeout=aiohttp.ClientTimeout(total=30),
     ) as response:
         response.raise_for_status()
         payload = await response.json(content_type=None)
 
-    html = payload.get("rawHtml") if isinstance(payload, dict) else None
-    if not isinstance(html, str) or not html.strip():
-        raise ValueError("API Львівобленерго не повернуло rawHtml графіка")
-    return parse_schedule(html, GROUP)
+    menus = payload.get("hydra:member") if isinstance(payload, dict) else payload
+    if not isinstance(menus, list):
+        raise ValueError("API Львівобленерго повернуло невідомий формат меню")
+    menu = next((item for item in menus if isinstance(item, dict) and item.get("type") == "photo-grafic"), None)
+    if menu is None:
+        raise ValueError("У відповіді API немає меню photo-grafic")
+    items = menu.get("menuItems") or []
+    if not isinstance(items, list):
+        raise ValueError("Поле menuItems має невідомий формат")
 
+    today = local_now().date()
+    errors = []
+    for item in items:
+        html = item.get("rawHtml") if isinstance(item, dict) else None
+        if not isinstance(html, str) or not html.strip():
+            continue
+        try:
+            schedule = parse_schedule(html, GROUP)
+        except ValueError as exc:
+            errors.append(str(exc))
+            continue
+        if date.fromisoformat(schedule["date"]) == today:
+            log.info("Графік успішно отримано: дата=%s, група=%s, інтервалів=%d", schedule["date"], GROUP, len(schedule["intervals"]))
+            return schedule
+    detail = "; ".join(errors[-3:])
+    raise ValueError("Не знайдено коректний графік на сьогодні для групи " + GROUP + ". Деталі: " + (detail or "у menuItems немає придатного rawHtml"))
 
 async def monitor():
     state = load_state()
@@ -175,6 +198,7 @@ async def monitor():
                 if state["signature"] is not None and signature != state["signature"]:
                     await send_message(session, schedule_text(schedule, "Графік змінено"))
                 state["signature"] = signature
+                log.info("Моніторинг активний: дата=%s, група=%s, інтервали=%s", schedule["date"], GROUP, schedule["intervals"])
 
                 today_key = now.date().isoformat()
                 if now.time() >= time(11, 0) and state["daily_sent"] != today_key:
