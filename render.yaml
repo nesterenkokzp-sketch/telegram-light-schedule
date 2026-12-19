@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: telegram-light-schedule
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    healthCheckPath: /health
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        value: "1801693817"
+      - key: POWER_GROUP
+        value: "3.2"
